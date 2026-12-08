@@ -1,0 +1,42 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'vn.edgelock'
+    compileSdk 36
+
+    defaultConfig {
+        applicationId 'vn.edgelock'
+        minSdk 26
+        targetSdk 36          // Android 16
+        versionCode 1
+        versionName '1.0'
+    }
+
+    signingConfigs {
+        release {
+            storeFile file('edgelock.keystore')
+            storePassword 'edgelock123'
+            keyAlias 'edgelock'
+            keyPassword 'edgelock123'
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.release
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    lint {
+        abortOnError false
+        checkReleaseBuilds false
+    }
+}
