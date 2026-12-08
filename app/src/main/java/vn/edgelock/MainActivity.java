@@ -16,6 +16,8 @@ import android.view.WindowInsets;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.LinearLayout;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.Switch;
@@ -25,7 +27,7 @@ import android.widget.Toast;
 public class MainActivity extends Activity {
 
     private LinearLayout root;
-    private TextView overlayStatus, adminStatus, notifStatus;
+    private TextView overlayStatus, adminStatus, notifStatus, writeStatus;
     private Switch mainSwitch;
     private boolean updating = false;
     private DevicePolicyManager dpm;
@@ -63,16 +65,44 @@ public class MainActivity extends Activity {
         root.addView(text("Vuốt từ mép trái hoặc phải vào trong để tắt màn hình. "
                 + "Không dùng Trợ năng (Accessibility) — dùng quyền Quản trị thiết bị để khoá máy.", 14));
 
+        // --- Cách tắt ---
+        section("1. Cách tắt màn hình");
+        RadioGroup rg = new RadioGroup(this);
+        RadioButton rSoft = new RadioButton(this);
+        rSoft.setId(1001);
+        rSoft.setText("Giữ vân tay / khuôn mặt (khuyên dùng)\nMàn hình đen ngay, máy tự tắt hẳn sau vài giây. "
+                + "Mở lại dùng vân tay bình thường.");
+        rSoft.setTextSize(15);
+        rSoft.setPadding(0, dp(6), 0, dp(6));
+        RadioButton rAdmin = new RadioButton(this);
+        rAdmin.setId(1002);
+        rAdmin.setText("Tắt ngay lập tức\nDùng quyền Quản trị thiết bị — Android sẽ bắt nhập mật khẩu khi mở máy.");
+        rAdmin.setTextSize(15);
+        rAdmin.setPadding(0, dp(6), 0, dp(6));
+        rg.addView(rSoft);
+        rg.addView(rAdmin);
+        rg.check(Cfg.p(this).getInt(Cfg.MODE, Cfg.MODE_SOFT) == Cfg.MODE_ADMIN ? 1002 : 1001);
+        rg.setOnCheckedChangeListener((g, id) -> {
+            Cfg.p(this).edit().putInt(Cfg.MODE, id == 1002 ? Cfg.MODE_ADMIN : Cfg.MODE_SOFT).apply();
+            refreshStatus();
+        });
+        root.addView(rg);
+
         // --- Quyền ---
-        section("1. Cấp quyền");
+        section("2. Cấp quyền");
         overlayStatus = text("", 14);
         root.addView(overlayStatus);
         button("Cho phép hiển thị trên ứng dụng khác", () -> startActivity(new Intent(
                 Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()))));
 
+        writeStatus = text("", 14);
+        root.addView(writeStatus);
+        button("Cho phép thay đổi cài đặt hệ thống (cho chế độ giữ vân tay)", () -> startActivity(new Intent(
+                Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:" + getPackageName()))));
+
         adminStatus = text("", 14);
         root.addView(adminStatus);
-        button("Bật quyền Quản trị thiết bị (để tắt màn hình)", () -> {
+        button("Bật quyền Quản trị thiết bị (chỉ cho chế độ tắt ngay)", () -> {
             Intent i = new Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN);
             i.putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, admin);
             i.putExtra(DevicePolicyManager.EXTRA_ADD_EXPLANATION,
@@ -89,7 +119,7 @@ public class MainActivity extends Activity {
         });
 
         // --- Bật/tắt ---
-        section("2. Bật tính năng");
+        section("3. Bật tính năng");
         mainSwitch = new Switch(this);
         mainSwitch.setText("Bật vuốt để tắt màn hình");
         mainSwitch.setTextSize(17);
@@ -102,8 +132,10 @@ public class MainActivity extends Activity {
                     setSwitch(false);
                     return;
                 }
-                if (!dpm.isAdminActive(admin)) {
+                if (isAdminMode() && !dpm.isAdminActive(admin)) {
                     toast("Lưu ý: chưa bật quyền Quản trị thiết bị nên vuốt sẽ chưa tắt được màn hình.");
+                } else if (!isAdminMode() && !Settings.System.canWrite(this)) {
+                    toast("Lưu ý: chưa cho phép thay đổi cài đặt hệ thống nên vuốt sẽ chưa tắt được màn hình.");
                 }
                 Cfg.p(this).edit().putBoolean(Cfg.ENABLED, true).apply();
                 startForegroundService(new Intent(this, EdgeService.class));
@@ -115,7 +147,7 @@ public class MainActivity extends Activity {
         root.addView(mainSwitch);
 
         // --- Tuỳ chỉnh ---
-        section("3. Tuỳ chỉnh");
+        section("4. Tuỳ chỉnh");
         check("Mép trái", Cfg.LEFT, true);
         check("Mép phải", Cfg.RIGHT, true);
         check("Hiện vùng vuốt (để căn chỉnh)", Cfg.VISIBLE, false);
@@ -126,16 +158,17 @@ public class MainActivity extends Activity {
         seek("Quãng vuốt cần thiết", " dp", Cfg.DIST, 20, 200, Cfg.D_DIST);
 
         // --- Khác ---
-        section("4. Khác");
+        section("5. Khác");
         button("Thử tắt màn hình ngay", () -> {
-            if (dpm.isAdminActive(admin)) dpm.lockNow();
-            else toast("Chưa bật quyền Quản trị thiết bị.");
+            if (!Cfg.p(this).getBoolean(Cfg.ENABLED, false) || !Settings.canDrawOverlays(this)) {
+                toast("Hãy bật \"Bật vuốt để tắt màn hình\" trước.");
+                return;
+            }
+            startForegroundService(new Intent(this, EdgeService.class).setAction(EdgeService.ACTION_LOCK));
         });
         button("Thu hồi quyền Quản trị (cần làm trước khi gỡ app)", () -> {
-            Cfg.p(this).edit().putBoolean(Cfg.ENABLED, false).apply();
-            stopService(new Intent(this, EdgeService.class));
             if (dpm.isAdminActive(admin)) dpm.removeActiveAdmin(admin);
-            toast("Đã thu hồi. Giờ bạn có thể gỡ app bình thường.");
+            toast("Đã thu hồi quyền Quản trị. Chế độ giữ vân tay vẫn dùng bình thường.");
             root.postDelayed(this::refreshStatus, 600);
         });
 
@@ -147,7 +180,10 @@ public class MainActivity extends Activity {
                         + "• Có thể tạm dừng nhanh từ thông báo của app.\n"
                         + "• Nếu Android báo \"Cài đặt bị hạn chế\" khi cấp quyền: vào Cài đặt → Ứng dụng → "
                         + "Vuốt Tắt Màn Hình → menu ⋮ → \"Cho phép cài đặt bị hạn chế\", rồi thử lại.\n"
-                        + "• Một số máy sẽ yêu cầu nhập PIN thay vì vân tay ở lần mở khoá ngay sau khi app khoá máy.", 13));
+                        + "• Chế độ giữ vân tay: máy tắt hẳn sau khoảng thời gian chờ ngắn nhất mà máy cho phép "
+                        + "(thường vài giây đến 10 giây); trong lúc đó màn hình đen, chạm vào để huỷ. "
+                        + "App tự trả lại thời gian tắt màn hình cũ ngay sau đó.\n"
+                        + "• Nếu đang dùng chế độ giữ vân tay, bạn có thể thu hồi quyền Quản trị thiết bị ở mục 5.", 13));
     }
 
     @Override
@@ -161,8 +197,13 @@ public class MainActivity extends Activity {
         boolean adm = dpm.isAdminActive(admin);
         boolean notif = Build.VERSION.SDK_INT < 33
                 || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED;
+        boolean write = Settings.System.canWrite(this);
+        boolean adminMode = isAdminMode();
         overlayStatus.setText((overlay ? "✅" : "❌") + " Hiển thị trên ứng dụng khác");
-        adminStatus.setText((adm ? "✅" : "❌") + " Quản trị thiết bị (khoá màn hình)");
+        writeStatus.setText((write ? "✅" : (adminMode ? "➖" : "❌")) + " Thay đổi cài đặt hệ thống"
+                + (adminMode ? " (không cần cho chế độ đang chọn)" : ""));
+        adminStatus.setText((adm ? "✅" : (adminMode ? "❌" : "➖")) + " Quản trị thiết bị"
+                + (adminMode ? "" : " (không cần cho chế độ đang chọn)"));
         notifStatus.setText((notif ? "✅" : "⚠️") + " Thông báo");
 
         boolean enabled = Cfg.p(this).getBoolean(Cfg.ENABLED, false);
@@ -170,6 +211,10 @@ public class MainActivity extends Activity {
             startForegroundService(new Intent(this, EdgeService.class));
         }
         setSwitch(enabled && overlay);
+    }
+
+    private boolean isAdminMode() {
+        return Cfg.p(this).getInt(Cfg.MODE, Cfg.MODE_SOFT) == Cfg.MODE_ADMIN;
     }
 
     private void setSwitch(boolean on) {

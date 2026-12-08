@@ -6,8 +6,12 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.app.admin.DevicePolicyManager;
+import android.content.BroadcastReceiver;
 import android.content.ComponentName;
+import android.content.ContentResolver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
 import android.content.res.Configuration;
@@ -15,7 +19,9 @@ import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.graphics.drawable.Icon;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.provider.Settings;
@@ -40,6 +46,7 @@ public class EdgeService extends Service {
     public static final String ACTION_REFRESH = "vn.edgelock.REFRESH";
     public static final String ACTION_PAUSE = "vn.edgelock.PAUSE";
     public static final String ACTION_STOP = "vn.edgelock.STOP";
+    public static final String ACTION_LOCK = "vn.edgelock.LOCK";
 
     private static final String CHANNEL = "edge_service";
     private static final int NOTIF_ID = 1;
@@ -49,6 +56,17 @@ public class EdgeService extends Service {
     private WindowManager wm;
     private final List<View> views = new ArrayList<>();
     private boolean paused = false;
+
+    // Chế độ "giữ vân tay": màn đen + hạ thời gian chờ tắt màn hình
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private View blackView;
+    private final Runnable softSleepFallback = this::endSoftSleep;
+    private final BroadcastReceiver screenReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context c, Intent i) {
+            if (Intent.ACTION_SCREEN_OFF.equals(i.getAction())) endSoftSleep();
+        }
+    };
 
     @Override
     public IBinder onBind(Intent intent) {
@@ -64,6 +82,14 @@ public class EdgeService extends Service {
                 "Dịch vụ vuốt tắt màn hình", NotificationManager.IMPORTANCE_LOW);
         ch.setShowBadge(false);
         nm.createNotificationChannel(ch);
+
+        IntentFilter f = new IntentFilter(Intent.ACTION_SCREEN_OFF);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(screenReceiver, f, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(screenReceiver, f);
+        }
+        restoreTimeout(); // phòng khi lần trước app bị dừng giữa chừng
         running = true;
     }
 
@@ -85,6 +111,7 @@ public class EdgeService extends Service {
             return START_NOT_STICKY;
         }
         buildViews();
+        if (ACTION_LOCK.equals(action)) handler.postDelayed(this::lockScreen, 300);
         return START_STICKY;
     }
 
@@ -102,6 +129,11 @@ public class EdgeService extends Service {
 
     @Override
     public void onDestroy() {
+        endSoftSleep();
+        try {
+            unregisterReceiver(screenReceiver);
+        } catch (Exception ignored) {
+        }
         removeViews();
         running = false;
         super.onDestroy();
@@ -219,6 +251,14 @@ public class EdgeService extends Service {
     // ---------------- Lock ----------------
 
     void lockScreen() {
+        if (Cfg.p(this).getInt(Cfg.MODE, Cfg.MODE_SOFT) == Cfg.MODE_ADMIN) {
+            lockWithAdmin();
+        } else {
+            softSleep();
+        }
+    }
+
+    private void lockWithAdmin() {
         DevicePolicyManager dpm = getSystemService(DevicePolicyManager.class);
         ComponentName admin = new ComponentName(this, AdminReceiver.class);
         if (dpm == null || !dpm.isAdminActive(admin)) {
@@ -232,6 +272,92 @@ public class EdgeService extends Service {
         } catch (SecurityException e) {
             Toast.makeText(this, "Không khoá được: " + e.getMessage(), Toast.LENGTH_LONG).show();
         }
+    }
+
+    /**
+     * Phủ màn hình đen ngay lập tức và hạ thời gian chờ tắt màn hình xuống mức thấp nhất.
+     * Máy tự tắt màn hình như khi để yên -> lần mở sau vẫn dùng được vân tay/khuôn mặt.
+     * Khi màn hình tắt (hoặc người dùng chạm vào màn đen) thì trả lại thời gian chờ cũ.
+     */
+    private void softSleep() {
+        if (!Settings.System.canWrite(this)) {
+            Toast.makeText(this, "Chưa cấp quyền \"Thay đổi cài đặt hệ thống\" — mở app để cấp quyền.",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (blackView != null) return;
+        if (Cfg.p(this).getBoolean(Cfg.VIBRATE, true)) vibrate();
+
+        SharedPreferences p = Cfg.p(this);
+        ContentResolver cr = getContentResolver();
+        if (!p.contains(Cfg.SAVED_TIMEOUT)) {
+            int cur = Settings.System.getInt(cr, Settings.System.SCREEN_OFF_TIMEOUT, 30000);
+            p.edit().putInt(Cfg.SAVED_TIMEOUT, cur).commit();
+        }
+        try {
+            Settings.System.putInt(cr, Settings.System.SCREEN_OFF_TIMEOUT, 1000);
+        } catch (Exception e) {
+            restoreTimeout();
+            Toast.makeText(this, "Không đổi được thời gian tắt màn hình: " + e.getMessage(),
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+
+        View v = new View(this);
+        v.setBackgroundColor(0xFF000000);
+        v.setOnTouchListener((view, e) -> {
+            if (e.getActionMasked() == MotionEvent.ACTION_DOWN) endSoftSleep(); // chạm = huỷ
+            return true;
+        });
+        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                        | WindowManager.LayoutParams.FLAG_FULLSCREEN,
+                PixelFormat.OPAQUE);
+        lp.gravity = Gravity.LEFT | Gravity.TOP;
+        if (Build.VERSION.SDK_INT >= 30) {
+            lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+        } else if (Build.VERSION.SDK_INT >= 28) {
+            lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+        }
+        lp.setTitle("EdgeLockBlack");
+        try {
+            wm.addView(v, lp);
+            blackView = v;
+        } catch (Exception e) {
+            restoreTimeout();
+            return;
+        }
+        handler.postDelayed(softSleepFallback, 60000); // an toàn: tối đa 60 giây
+    }
+
+    private void endSoftSleep() {
+        handler.removeCallbacks(softSleepFallback);
+        restoreTimeout();
+        if (blackView != null) {
+            try {
+                wm.removeView(blackView);
+            } catch (Exception ignored) {
+            }
+            blackView = null;
+        }
+    }
+
+    private void restoreTimeout() {
+        SharedPreferences p = Cfg.p(this);
+        if (!p.contains(Cfg.SAVED_TIMEOUT)) return;
+        int old = p.getInt(Cfg.SAVED_TIMEOUT, 30000);
+        try {
+            if (Settings.System.canWrite(this)) {
+                Settings.System.putInt(getContentResolver(), Settings.System.SCREEN_OFF_TIMEOUT, old);
+            }
+        } catch (Exception ignored) {
+        }
+        p.edit().remove(Cfg.SAVED_TIMEOUT).apply();
     }
 
     @SuppressWarnings("deprecation")
